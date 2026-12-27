@@ -28,6 +28,16 @@ tauri-plugin-updater = "2.14.0"
 tauri-plugin-window-state = "2"
 url = "2"
 
+# Микрофон в WKWebView: включаем mediaDevices через конфигурацию до создания окна.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSValue", "NSString"] }
+objc2-web-kit = { version = "0.3.2", features = ["WKWebViewConfiguration", "WKPreferences"] }
+
+# Микрофон в WebKitGTK: включаем MediaStream в настройках окна.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = "=2.0.2"
+
 [profile.release]
 strip = true
 lto = true
