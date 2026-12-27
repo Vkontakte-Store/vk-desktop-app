@@ -780,7 +780,7 @@ mod deep_link_tests {
 fn macos_media_capture_configuration()
 -> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
     use objc2::runtime::NSObjectProtocol;
-    use objc2_foundation::{NSKeyValueCoding, NSNumber, NSString};
+    use objc2_foundation::{NSNumber, NSString};
 
     let mtm = objc2::MainThreadMarker::new()?;
     let configuration = unsafe { objc2_web_kit::WKWebViewConfiguration::new(mtm) };
@@ -792,7 +792,7 @@ fn macos_media_capture_configuration()
     }
     let yes = NSNumber::numberWithBool(true);
     let result = objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
-        preferences.setValue_forKey(Some(&yes), &key);
+        let _: () = objc2::msg_send![&*preferences, setValue: &*yes, forKey: &*key];
     }));
     if result.is_err() {
         eprintln!("failed to enable mediaDevicesEnabled");
