@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- macOS показывает этот текст в запросе доступа к микрофону.
+	     Без него система не пускает приложение к микрофону. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Микрофон нужен, чтобы записать голосовое сообщение для ИИ-чата.</string>
+</dict>
+</plist>

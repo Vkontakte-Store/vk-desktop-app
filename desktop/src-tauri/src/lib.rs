@@ -108,7 +108,7 @@ pub fn run() -> Result<(), String> {
 
             let site_for_nav = site_for_window.clone();
             let site_for_load = site_for_window.clone();
-            let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(initial))
+            let window_builder = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(initial))
                 .title(WINDOW_TITLE)
                 .inner_size(1100.0, 720.0)
                 .min_inner_size(800.0, 480.0)
@@ -150,7 +150,28 @@ pub fn run() -> Result<(), String> {
                         ));
                     }
                 })
-                .build()?;
+                // Голосовой ввод в ИИ-чате: запрос микрофона от сайта разрешаем сами.
+                // На macOS wry и так разрешает, на Windows WebView2 спросил бы своё окно,
+                // а WebKitGTK без обработчика молча отказывает.
+                .on_permission_request(|_webview, kind| match kind {
+                    tauri::webview::PermissionKind::Microphone => {
+                        tauri::webview::PermissionResponse::Allow
+                    }
+                    _ => tauri::webview::PermissionResponse::Default,
+                });
+
+            // В WKWebView на macOS navigator.mediaDevices по умолчанию выключен,
+            // и сайт считает, что браузер не умеет записывать голос.
+            #[cfg(target_os = "macos")]
+            let window_builder = match macos_media_capture_configuration() {
+                Some(configuration) => window_builder.with_webview_configuration(configuration),
+                None => window_builder,
+            };
+
+            let window = window_builder.build()?;
+
+            #[cfg(target_os = "linux")]
+            enable_linux_media_stream(&window);
 
             // Размер и положение с прошлого запуска. Если сохранённого нет, остаётся центр.
             let _ = window.restore_state(window_state_flags());
@@ -748,4 +769,47 @@ mod deep_link_tests {
         assert!(!super::navigation_allowed(&parsed("https://www.vkontakte.store.evil.test/"), &prod));
         assert!(!super::navigation_allowed(&parsed("https://vk.com/vkstorevk"), &prod));
     }
+}
+
+/// WKWebView на macOS прячет `navigator.mediaDevices`, пока не включена настройка
+/// `mediaDevicesEnabled`: у WebKit она по умолчанию выключена для встроенных окон.
+/// Публичного API для неё нет, поэтому пишем её через KVC до создания окна:
+/// после создания настройка уже не действует. Если ключа нет в этой версии macOS,
+/// исключение ловим и окно открывается как раньше.
+#[cfg(target_os = "macos")]
+fn macos_media_capture_configuration()
+-> Option<objc2::rc::Retained<objc2_web_kit::WKWebViewConfiguration>> {
+    use objc2::runtime::NSObjectProtocol;
+    use objc2_foundation::{NSKeyValueCoding, NSNumber, NSString};
+
+    let mtm = objc2::MainThreadMarker::new()?;
+    let configuration = unsafe { objc2_web_kit::WKWebViewConfiguration::new(mtm) };
+    let preferences = unsafe { configuration.preferences() };
+    let key = NSString::from_str("mediaDevicesEnabled");
+    if !preferences.respondsToSelector(objc2::sel!(setMediaDevicesEnabled:)) {
+        eprintln!("mediaDevicesEnabled is not supported by this WebKit");
+        return Some(configuration);
+    }
+    let yes = NSNumber::numberWithBool(true);
+    let result = objc2::exception::catch(std::panic::AssertUnwindSafe(|| unsafe {
+        preferences.setValue_forKey(Some(&yes), &key);
+    }));
+    if result.is_err() {
+        eprintln!("failed to enable mediaDevicesEnabled");
+    }
+    Some(configuration)
+}
+
+/// WebKitGTK: MediaStream включён по умолчанию, но если сборка системы его выключила,
+/// включаем сами. Доступ к микрофону даёт обработчик разрешений окна.
+#[cfg(target_os = "linux")]
+fn enable_linux_media_stream(window: &WebviewWindow) {
+    use webkit2gtk::{SettingsExt, WebViewExt};
+    let _ = window.with_webview(|webview| {
+        if let Some(settings) = webview.inner().settings() {
+            if !settings.enables_media_stream() {
+                settings.set_enable_media_stream(true);
+            }
+        }
+    });
 }

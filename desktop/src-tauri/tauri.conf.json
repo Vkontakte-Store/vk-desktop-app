@@ -42,6 +42,9 @@
         "desktopTemplate": "vkontakte-store.desktop"
       }
     },
+    "macOS": {
+      "entitlements": "Entitlements.plist"
+    },
     "createUpdaterArtifacts": true,
     "publisher": "Vkontakte Store"
   },
