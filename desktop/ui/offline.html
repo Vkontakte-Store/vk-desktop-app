@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ВКонтакте Store</title>
+    <style>
+      :root { color-scheme: light dark; }
+      html, body { height: 100%; margin: 0; }
+      body {
+        display: flex; align-items: center; justify-content: center;
+        font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #f5f6f8; color: #2c2d2e;
+      }
+      main { max-width: 420px; padding: 32px; text-align: center; }
+      .icon {
+        width: 64px; height: 64px; margin: 0 auto 20px; border-radius: 16px;
+        background: #5181b8; color: #fff; font-size: 32px; line-height: 64px;
+      }
+      h1 { font-size: 20px; margin: 0 0 8px; }
+      p { margin: 0 0 20px; color: #6d7885; }
+      button {
+        border: 0; border-radius: 8px; padding: 10px 20px; font: inherit; font-weight: 500;
+        background: #5181b8; color: #fff; cursor: pointer;
+      }
+      button:hover { background: #4872a3; }
+      button[disabled] { opacity: .6; cursor: default; }
+      @media (prefers-color-scheme: dark) {
+        body { background: #19191a; color: #e1e3e6; }
+        p { color: #8c8e91; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="icon" aria-hidden="true">⚡</div>
+      <h1>Не удаётся открыть ВКонтакте Store</h1>
+      <p>Проверьте подключение к интернету. Как только связь появится, нажмите «Повторить».</p>
+      <button id="retry" type="button">Повторить</button>
+    </main>
+    <script>
+      (function () {
+        var site = "https://vkontakte.store/";
+        var button = document.getElementById("retry");
+        window.__vksSetSite = function (url) { if (url) site = url; };
+        function retry() {
+          button.disabled = true;
+          button.textContent = "Проверяем…";
+          location.replace(site);
+        }
+        button.addEventListener("click", retry);
+        window.addEventListener("online", retry);
+      })();
+    </script>
+  </body>
+</html>

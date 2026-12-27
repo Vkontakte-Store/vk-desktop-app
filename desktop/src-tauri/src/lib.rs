@@ -1,36 +1,66 @@
 //! Окно десктопа: открывает сайт ВКонтакте Store и больше ничего не делает.
 //! Своего сервера и токенов VK здесь нет. Вход — обычный переход VK ID
 //! в этом же окне, cookie сессии лежит в профиле окна и переживает запуск.
-//! Проверка обновлений включается, только когда в конфиге есть открытый ключ.
+//! Обновления приходят с GitHub Releases и проверяются подписью открытым ключом.
+
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::webview::{NewWindowResponse, WebviewWindowBuilder};
-use tauri::{AppHandle, Manager, WebviewUrl};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow};
+use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_plugin_window_state::{StateFlags, WindowExt};
 use url::Url;
 
-/// Адрес по умолчанию. Прод-домен ещё не выбран, поэтому сборка без переменной
-/// смотрит на dev-стенд, а не на localhost: VK ID localhost не принимает.
-pub const DEFAULT_SITE_URL: &str = "https://dev.vkontakte.store";
+/// Адрес по умолчанию — прод. Dev-вариант собирается с
+/// `VKS_SITE_URL=https://dev.vkontakte.store`.
+pub const DEFAULT_SITE_URL: &str = "https://vkontakte.store";
 
 const WINDOW_TITLE: &str = "ВКонтакте Store";
+const WINDOW_LABEL: &str = "main";
+
+/// Схема ссылок, которые открывают приложение: `vkstore://open/app/...`.
+const DEEP_LINK_SCHEME: &str = "vkstore";
 
 /// Хосты, на которые VK ID реально умеет вернуть код. Другой https-адрес
 /// в сборку не пускаем: человек ввёл бы пароль VK на чужой странице.
 const ALLOWED_HTTPS_HOSTS: &[&str] = &[
+    "vkontakte.store",
     "dev.vkontakte.store",
     "app.vkontakte.store",
-    "vkontakte.store",
 ];
+
+/// Адрес сайта этой сборки, нужен пунктам меню и глубоким ссылкам.
+struct SiteUrl(Url);
+
+/// Глубокая ссылка, пришедшая до того, как окно создано.
+struct PendingDeepLink(Mutex<Option<Url>>);
 
 pub fn run() -> Result<(), String> {
     let site = configured_site_url()?;
     let site_for_window = site.clone();
 
-    let mut builder =
-        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // Второй запуск не плодит окно: сессия одна, фокус возвращаем в неё.
-            focus_main(&app);
-        }));
+    let mut builder = tauri::Builder::default()
+        .plugin(
+            // Первый плагин: второй запуск не плодит окно, фокус возвращаем в него.
+            // С включённой возможностью deep-link аргументы второго запуска
+            // (ссылка vkstore://) уходят в плагин глубоких ссылок.
+            tauri_plugin_single_instance::init(|app, _args, _cwd| {
+                focus_main(app);
+            }),
+        )
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(window_state_flags())
+                .build(),
+        )
+        .manage(SiteUrl(site.clone()))
+        .manage(PendingDeepLink(Mutex::new(None)));
+
     if updater_configured() {
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
@@ -40,43 +70,105 @@ pub fn run() -> Result<(), String> {
         .on_menu_event(|app, event| on_menu(app, &event))
         .setup(move |app| {
             let handle = app.handle().clone();
+
+            // AppImage и portable-сборки система сама не регистрирует.
+            #[cfg(any(target_os = "linux", windows))]
+            if let Err(err) = app.deep_link().register_all() {
+                eprintln!("deep link register failed: {err}");
+            }
+
+            let deep_handle = handle.clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    handle_deep_link(&deep_handle, &url);
+                }
+            });
+            // Запуск по ссылке: на macOS событие могло прийти раньше подписки,
+            // на Windows и Linux ссылка лежит в аргументах командной строки.
+            let startup_links = app.deep_link().get_current().ok().flatten().or_else(|| {
+                std::env::args()
+                    .nth(1)
+                    .and_then(|arg| Url::parse(&arg).ok())
+                    .filter(|url| url.scheme() == DEEP_LINK_SCHEME)
+                    .map(|url| vec![url])
+            });
+            if let Some(url) = startup_links.and_then(|urls| urls.into_iter().next()) {
+                if let Some(target) = deep_link_target(&url, &site_for_window) {
+                    *app.state::<PendingDeepLink>().0.lock().unwrap() = Some(target);
+                }
+            }
+
+            let initial = app
+                .state::<PendingDeepLink>()
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| site_for_window.clone());
+
             let site_for_nav = site_for_window.clone();
-            let window =
-                WebviewWindowBuilder::new(app, "main", WebviewUrl::External(site_for_window))
-                    .title(WINDOW_TITLE)
-                    .inner_size(1100.0, 720.0)
-                    .min_inner_size(800.0, 480.0)
-                    .center()
-                    .focused(true)
-                    // Пока сайт грузится, фон как у шапки кабинета, а не белая вспышка.
-                    .background_color(tauri::window::Color(0x51, 0x81, 0xb8, 255))
-                    // Профиль на диске. incognito стёр бы cookie сессии при выходе.
-                    .incognito(false)
-                    // На Linux и Windows буфер обмена из коробки выключен, вставка в таблице молчала бы.
-                    .enable_clipboard_access()
-                    .on_document_title_changed(|window, _title| {
-                        let _ = window.set_title(WINDOW_TITLE);
-                    })
-                    .on_navigation(move |url| {
-                        if navigation_allowed(url, &site_for_nav) {
-                            return true;
-                        }
-                        // Чужой адрес не оставляем под заголовком «ВКонтакте Store».
-                        open_external(url);
-                        false
-                    })
-                    .on_new_window(|url, _features| {
-                        // window.open (помощь, группа VK) всегда уходит в системный браузер.
-                        open_external(&url);
-                        NewWindowResponse::Deny
-                    })
-                    .build()?;
-            let _ = window;
+            let site_for_load = site_for_window.clone();
+            let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(initial))
+                .title(WINDOW_TITLE)
+                .inner_size(1100.0, 720.0)
+                .min_inner_size(800.0, 480.0)
+                .center()
+                .focused(true)
+                // Пока сайт грузится, фон как у шапки кабинета, а не белая вспышка.
+                .background_color(tauri::window::Color(0x51, 0x81, 0xb8, 255))
+                // Профиль на диске. incognito стёр бы cookie сессии при выходе.
+                .incognito(false)
+                // На Linux и Windows буфер обмена из коробки выключен, вставка в таблице молчала бы.
+                .enable_clipboard_access()
+                .on_document_title_changed(|window, _title| {
+                    let _ = window.set_title(WINDOW_TITLE);
+                })
+                .on_navigation(move |url| {
+                    if is_offline_page(url) || navigation_allowed(url, &site_for_nav) {
+                        return true;
+                    }
+                    // Чужой адрес не оставляем под заголовком «ВКонтакте Store».
+                    open_external(url);
+                    false
+                })
+                .on_new_window(|url, _features| {
+                    // window.open (помощь, группа VK) всегда уходит в системный браузер.
+                    open_external(&url);
+                    NewWindowResponse::Deny
+                })
+                .on_page_load(move |window, payload| {
+                    if payload.event() != tauri::webview::PageLoadEvent::Finished {
+                        return;
+                    }
+                    if is_offline_page(payload.url()) {
+                        // Страница «нет связи» собрана внутрь приложения и не знает,
+                        // прод это или dev: адрес подставляем отсюда.
+                        let site_js = serde_json::to_string(site_for_load.as_str())
+                            .unwrap_or_else(|_| "\"https://vkontakte.store/\"".to_string());
+                        let _ = window.eval(format!(
+                            "window.__vksSetSite && window.__vksSetSite({site_js})"
+                        ));
+                    }
+                })
+                .build()?;
+
+            // Размер и положение с прошлого запуска. Если сохранённого нет, остаётся центр.
+            let _ = window.restore_state(window_state_flags());
+
+            // Сайт недоступен (нет сети, сервер лежит) — показываем свою страницу,
+            // а не пустое окно или системную ошибку WebView.
+            let probe_window = window.clone();
+            let probe_site = site_for_window.clone();
+            std::thread::spawn(move || {
+                if !site_reachable(&probe_site) {
+                    show_offline(&probe_window);
+                }
+            });
 
             if updater_configured() {
                 let app = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(err) = install_update_if_any(&app).await {
+                    if let Err(err) = install_update_if_any(&app, false).await {
                         eprintln!("updater check failed: {err}");
                     }
                 });
@@ -87,8 +179,12 @@ pub fn run() -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
-fn focus_main(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+fn window_state_flags() -> StateFlags {
+    StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED | StateFlags::FULLSCREEN
+}
+
+fn focus_main<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -97,11 +193,31 @@ fn focus_main(app: &AppHandle) {
 
 fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Menu<R>> {
     // На macOS вставка в поле работает только если в меню есть штатные пункты правки.
+    #[cfg(target_os = "macos")]
+    let app_menu = Submenu::with_items(
+        app,
+        WINDOW_TITLE,
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some("О программе «ВКонтакте Store»"), None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, Some("Скрыть"))?,
+            &PredefinedMenuItem::hide_others(app, Some("Скрыть остальные"))?,
+            &PredefinedMenuItem::show_all(app, Some("Показать все"))?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, Some("Выйти"))?,
+        ],
+    )?;
     let file = Submenu::with_items(
         app,
         "Файл",
         true,
-        &[&PredefinedMenuItem::quit(app, Some("Выход"))?],
+        &[
+            &MenuItem::with_id(app, "open-browser", "Открыть в браузере", true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, Some("Закрыть окно"))?,
+            &PredefinedMenuItem::quit(app, Some("Выход"))?,
+        ],
     )?;
     let edit = Submenu::with_items(
         app,
@@ -117,30 +233,158 @@ fn build_menu<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<Men
             &PredefinedMenuItem::select_all(app, Some("Выделить всё"))?,
         ],
     )?;
-    let view = Submenu::with_items(
-        app,
-        "Вид",
-        true,
-        &[&MenuItem::with_id(
+    let mut view_items: Vec<Box<dyn tauri::menu::IsMenuItem<R>>> = vec![
+        Box::new(MenuItem::with_id(
             app,
             "reload",
             "Обновить",
             true,
             Some("CmdOrCtrl+R"),
-        )?],
+        )?),
+        Box::new(MenuItem::with_id(
+            app,
+            "home",
+            "На главную",
+            true,
+            Some("CmdOrCtrl+Shift+H"),
+        )?),
+        Box::new(PredefinedMenuItem::separator(app)?),
+        Box::new(PredefinedMenuItem::fullscreen(app, Some("Во весь экран"))?),
+    ];
+    if updater_configured() {
+        view_items.push(Box::new(PredefinedMenuItem::separator(app)?));
+        view_items.push(Box::new(MenuItem::with_id(
+            app,
+            "check-update",
+            "Проверить обновления…",
+            true,
+            None::<&str>,
+        )?));
+    }
+    let view_refs: Vec<&dyn tauri::menu::IsMenuItem<R>> =
+        view_items.iter().map(|item| item.as_ref()).collect();
+    let view = Submenu::with_items(app, "Вид", true, &view_refs)?;
+    let window_menu = Submenu::with_items(
+        app,
+        "Окно",
+        true,
+        &[
+            &PredefinedMenuItem::minimize(app, Some("Свернуть"))?,
+            &PredefinedMenuItem::maximize(app, Some("Развернуть"))?,
+        ],
     )?;
-    Menu::with_items(app, &[&file, &edit, &view])
+
+    #[cfg(target_os = "macos")]
+    let menu = Menu::with_items(app, &[&app_menu, &file, &edit, &view, &window_menu])?;
+    #[cfg(not(target_os = "macos"))]
+    let menu = Menu::with_items(app, &[&file, &edit, &view, &window_menu])?;
+    Ok(menu)
 }
 
 fn on_menu(app: &AppHandle, event: &MenuEvent) {
-    if event.id() == "reload" {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.eval("location.reload()");
+    let site = app.state::<SiteUrl>().0.clone();
+    let window = app.get_webview_window(WINDOW_LABEL);
+    match event.id().0.as_str() {
+        "reload" => {
+            if let Some(window) = window {
+                let on_offline = window.url().map(|url| is_offline_page(&url)).unwrap_or(false);
+                if on_offline {
+                    go_home_if_reachable(window, site);
+                } else {
+                    let _ = window.eval("location.reload()");
+                }
+            }
         }
+        "home" => {
+            if let Some(window) = window {
+                go_home_if_reachable(window, site);
+            }
+        }
+        "open-browser" => {
+            // Текущая страница сайта, если открыта она; иначе корень сайта.
+            let current = window
+                .as_ref()
+                .and_then(|w| w.url().ok())
+                .filter(|url| {
+                    url.scheme() == "https"
+                        && host_eq(
+                            url.host_str().unwrap_or(""),
+                            site.host_str().unwrap_or(""),
+                        )
+                })
+                .unwrap_or(site);
+            let _ = open::that(current.as_str());
+        }
+        "check-update" => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(err) = install_update_if_any(&app, true).await {
+                    eprintln!("updater check failed: {err}");
+                    message(
+                        &app,
+                        "Не удалось проверить обновления. Проверьте подключение к интернету и попробуйте позже.",
+                    );
+                }
+            });
+        }
+        _ => {}
     }
 }
 
-/// Адрес, зашитый при сборке (`VKS_SITE_URL` или dev-стенд).
+fn go_home_if_reachable(window: WebviewWindow, site: Url) {
+    std::thread::spawn(move || {
+        if site_reachable(&site) {
+            let _ = window.navigate(site);
+        } else {
+            show_offline(&window);
+        }
+    });
+}
+
+fn message(app: &AppHandle, text: &str) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    app.dialog()
+        .message(text)
+        .title(WINDOW_TITLE)
+        .kind(MessageDialogKind::Info)
+        .show(|_| {});
+}
+
+/// Страница «нет связи» лежит внутри приложения: `tauri://localhost` на macOS и Linux,
+/// `http://tauri.localhost` на Windows.
+fn is_offline_page(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or("");
+    (url.scheme() == "tauri" && host == "localhost")
+        || (matches!(url.scheme(), "http" | "https") && host == "tauri.localhost")
+}
+
+/// Показать встроенную страницу «нет связи».
+fn show_offline(window: &WebviewWindow) {
+    #[cfg(windows)]
+    const OFFLINE: &str = "http://tauri.localhost/offline.html";
+    #[cfg(not(windows))]
+    const OFFLINE: &str = "tauri://localhost/offline.html";
+    if let Ok(url) = Url::parse(OFFLINE) {
+        let _ = window.navigate(url);
+    }
+}
+
+/// Есть ли TCP-соединение с сайтом. Ответа HTTP не ждём: нужен только признак,
+/// что сеть есть и сервер принимает соединения.
+fn site_reachable(site: &Url) -> bool {
+    let Some(host) = site.host_str() else {
+        return false;
+    };
+    let port = site.port_or_known_default().unwrap_or(443);
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    addrs
+        .into_iter()
+        .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(6)).is_ok())
+}
+
+/// Адрес, зашитый при сборке (`VKS_SITE_URL` или прод).
 pub fn configured_site_url() -> Result<Url, String> {
     parse_site_url(env!("VKS_SITE_URL")).map_err(|err| format!("Не открываю окно: {err}"))
 }
@@ -163,7 +407,7 @@ pub fn parse_site_url(raw: &str) -> Result<Url, &'static str> {
         "https" => {
             if !ALLOWED_HTTPS_HOSTS.contains(&host) {
                 return Err(
-                    "для https разрешены только dev.vkontakte.store, app.vkontakte.store и vkontakte.store",
+                    "для https разрешены только vkontakte.store, dev.vkontakte.store и app.vkontakte.store",
                 );
             }
             if url.port().is_some() {
@@ -181,18 +425,17 @@ pub fn parse_site_url(raw: &str) -> Result<Url, &'static str> {
 }
 
 /// Куда браузер реально уходит при входе. Стартуем на id.vk.ru/authorize,
-/// VK может перекинуть на id.vk.com или login.vk.com. vk.com не входит:
+/// VK может перекинуть на id.vk.com или login.vk.com. vk.com целиком не входит:
 /// ссылка на группу должна открыться снаружи, а не подменить кабинет.
-const VK_ID_HOSTS: &[&str] = &["id.vk.ru", "id.vk.com", "login.vk.com"];
+const VK_ID_HOSTS: &[&str] = &["id.vk.ru", "id.vk.com", "login.vk.com", "login.vk.ru"];
 
 /// confirmation_url редиректа ЮKassa — страница на yoomoney.ru.
 /// yookassa.ru — тот же платёж, если касса откроет свой поддомен.
 /// Чужой банк 3-D Secure сюда не входит: это уже не касса.
 const PAYMENT_HOSTS: &[&str] = &["yoomoney.ru", "yookassa.ru"];
 
-/// В окне остаются хост сборки, вход VK ID и страница оплаты.
+/// В окне остаются хост сборки (и его вариант с www), вход VK ID и страница оплаты.
 /// http — только localhost и 127.0.0.1, и только если сама сборка локальная.
-/// Иначе человек ушёл бы с dev-стенда на чужой http под нашим заголовком.
 pub fn navigation_allowed(url: &Url, site: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -202,7 +445,9 @@ pub fn navigation_allowed(url: &Url, site: &Url) -> bool {
     }
     match url.scheme() {
         "https" => {
-            host_eq(host, site.host_str().unwrap_or(""))
+            let site_host = site.host_str().unwrap_or("");
+            host_eq(host, site_host)
+                || (site.scheme() == "https" && host_eq(host, &format!("www.{site_host}")))
                 || host_in(host, VK_ID_HOSTS)
                 || host_in(host, PAYMENT_HOSTS)
         }
@@ -211,8 +456,58 @@ pub fn navigation_allowed(url: &Url, site: &Url) -> bool {
     }
 }
 
+/// `vkstore://open/<путь>?<параметры>` → страница сайта `<сайт>/<путь>?<параметры>`.
+/// Ссылка может только открыть страницу своего сайта: выход из пути (`..`)
+/// отбрасывается, остаётся корень сайта.
+pub fn deep_link_target(link: &Url, site: &Url) -> Option<Url> {
+    if link.scheme() != DEEP_LINK_SCHEME {
+        return None;
+    }
+    if !link.username().is_empty() || link.password().is_some() || link.port().is_some() {
+        return Some(site.clone());
+    }
+    let host = link.host_str().unwrap_or("");
+    let path = link.path().trim_start_matches('/');
+    let joined = if !host.is_empty() && host != "open" {
+        if path.is_empty() {
+            host.to_string()
+        } else {
+            format!("{host}/{path}")
+        }
+    } else {
+        path.to_string()
+    };
+    let bad = joined
+        .split('/')
+        .any(|part| part == ".." || part == "." || part.contains('%'));
+    let mut target = site.clone();
+    if bad {
+        return Some(site.clone());
+    }
+    target.set_path(&format!("/{joined}"));
+    target.set_query(link.query());
+    target.set_fragment(link.fragment());
+    if !navigation_allowed(&target, site) {
+        return Some(site.clone());
+    }
+    Some(target)
+}
+
+fn handle_deep_link(app: &AppHandle, link: &Url) {
+    let site = app.state::<SiteUrl>().0.clone();
+    let Some(target) = deep_link_target(link, &site) else {
+        return;
+    };
+    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+        let _ = window.navigate(target);
+        focus_main(app);
+    } else {
+        *app.state::<PendingDeepLink>().0.lock().unwrap() = Some(target);
+    }
+}
+
 fn open_external(url: &Url) {
-    if matches!(url.scheme(), "http" | "https") {
+    if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
         let _ = open::that(url.as_str());
     }
 }
@@ -234,7 +529,7 @@ fn host_in(host: &str, parents: &[&str]) -> bool {
     })
 }
 
-/// Пустой ключ в репозитории — это выключенные обновления, а не ошибка сборки.
+/// Пустой ключ в конфиге — это выключенные обновления, а не ошибка сборки.
 /// Закрытый ключ подписи в репозиторий не кладётся.
 fn updater_configured() -> bool {
     let Ok(conf) = serde_json::from_str::<serde_json::Value>(include_str!("../tauri.conf.json"))
@@ -264,16 +559,28 @@ fn updater_configured() -> bool {
 
 /// Качаем обновление и ставим его на диск. Окно само не перезапускаем:
 /// в таблице могут быть несохранённые правки, новая версия подхватится со следующего запуска.
-async fn install_update_if_any(app: &AppHandle) -> Result<(), String> {
+/// `manual` — проверка из меню: тогда говорим и о том, что обновлений нет.
+async fn install_update_if_any(app: &AppHandle, manual: bool) -> Result<(), String> {
     use tauri_plugin_updater::UpdaterExt;
     let updater = app.updater().map_err(|err| err.to_string())?;
     let Some(update) = updater.check().await.map_err(|err| err.to_string())? else {
+        if manual {
+            message(app, "У вас последняя версия.");
+        }
         return Ok(());
     };
+    let version = update.version.clone();
     update
         .download_and_install(|_chunk, _total| {}, || {})
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    message(
+        app,
+        &format!(
+            "Версия {version} скачана и установлена. Она включится при следующем запуске приложения."
+        ),
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -287,9 +594,11 @@ mod tests {
 
     #[test]
     fn site_url_allowlist() {
-        let dev = parse_site_url(DEFAULT_SITE_URL).expect("dev");
-        assert_eq!(dev.scheme(), "https");
-        assert_eq!(dev.host_str(), Some("dev.vkontakte.store"));
+        let prod = parse_site_url(DEFAULT_SITE_URL).expect("prod");
+        assert_eq!(prod.scheme(), "https");
+        assert_eq!(prod.host_str(), Some("vkontakte.store"));
+
+        assert!(parse_site_url("https://dev.vkontakte.store").is_ok());
 
         assert!(parse_site_url("https://app.vkontakte.store").is_ok());
         assert!(parse_site_url("https://vkontakte.store/").is_ok());
@@ -308,11 +617,11 @@ mod tests {
 
     #[test]
     fn window_keeps_only_site_login_and_payment() {
-        let dev = parsed(DEFAULT_SITE_URL);
+        let dev = parsed("https://vkontakte.store/");
         let local = parsed("http://localhost:3000");
 
         assert!(navigation_allowed(
-            &parsed("https://dev.vkontakte.store/app/billing?payment=pay-1"),
+            &parsed("https://vkontakte.store/app/billing?payment=pay-1"),
             &dev
         ));
         assert!(navigation_allowed(
@@ -347,7 +656,7 @@ mod tests {
             &dev
         ));
         assert!(!navigation_allowed(
-            &parsed("https://dev.vkontakte.store.evil.test/"),
+            &parsed("https://vkontakte.store.evil.test/"),
             &dev
         ));
         assert!(!navigation_allowed(
@@ -359,13 +668,13 @@ mod tests {
             &dev
         ));
         assert!(!navigation_allowed(
-            &parsed("http://dev.vkontakte.store/"),
+            &parsed("http://vkontakte.store/"),
             &dev
         ));
         assert!(!navigation_allowed(&parsed("http://localhost:3000/"), &dev));
         assert!(!navigation_allowed(&parsed("http://evil.example/"), &dev));
         assert!(!navigation_allowed(
-            &parsed("https://dev.vkontakte.store:8443/"),
+            &parsed("https://vkontakte.store:8443/"),
             &dev
         ));
         assert!(!navigation_allowed(&parsed("file:///tmp/x"), &dev));
@@ -385,9 +694,58 @@ mod tests {
             &local
         ));
         assert!(!navigation_allowed(
-            &parsed("https://dev.vkontakte.store/"),
+            &parsed("https://vkontakte.store/"),
             &local
         ));
         assert!(!navigation_allowed(&parsed("http://192.168.0.1/"), &local));
+    }
+}
+
+#[cfg(test)]
+mod deep_link_tests {
+    use super::deep_link_target;
+    use url::Url;
+
+    fn parsed(raw: &str) -> Url {
+        Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn deep_links_open_pages_of_own_site_only() {
+        let prod = parsed("https://vkontakte.store/");
+        assert_eq!(
+            deep_link_target(&parsed("vkstore://open/app/products?group=1"), &prod)
+                .unwrap()
+                .as_str(),
+            "https://vkontakte.store/app/products?group=1"
+        );
+        assert_eq!(
+            deep_link_target(&parsed("vkstore://app/groups"), &prod)
+                .unwrap()
+                .as_str(),
+            "https://vkontakte.store/app/groups"
+        );
+        assert_eq!(
+            deep_link_target(&parsed("vkstore://open"), &prod).unwrap().as_str(),
+            "https://vkontakte.store/"
+        );
+        // Разбор URL сам схлопывает «..», и адрес всё равно остаётся на своём сайте.
+        let escaped = deep_link_target(&parsed("vkstore://open/../../etc"), &prod).unwrap();
+        assert_eq!(escaped.host_str(), Some("vkontakte.store"));
+        let encoded = deep_link_target(&parsed("vkstore://open/%2e%2e/admin"), &prod).unwrap();
+        assert_eq!(encoded.host_str(), Some("vkontakte.store"));
+        assert_eq!(
+            deep_link_target(&parsed("vkstore://user@evil.example/"), &prod).unwrap().host_str(),
+            Some("vkontakte.store")
+        );
+        assert!(deep_link_target(&parsed("https://evil.example/"), &prod).is_none());
+    }
+
+    #[test]
+    fn www_alias_stays_in_window() {
+        let prod = parsed("https://vkontakte.store/");
+        assert!(super::navigation_allowed(&parsed("https://www.vkontakte.store/"), &prod));
+        assert!(!super::navigation_allowed(&parsed("https://www.vkontakte.store.evil.test/"), &prod));
+        assert!(!super::navigation_allowed(&parsed("https://vk.com/vkstorevk"), &prod));
     }
 }

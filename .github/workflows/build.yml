@@ -2,10 +2,28 @@ name: desktop
 
 on:
   workflow_dispatch:
+    inputs:
+      site:
+        description: "Какой сайт открывает сборка"
+        type: choice
+        options:
+          - prod
+          - dev
+        default: prod
   push:
-    branches: [tauri]
+    branches:
+      - tauri
+      - "tauri-*"
+      - "tauri/**"
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - master
+      - tauri
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -15,51 +33,101 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage,rpm
+            rust_targets: x86_64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+            rust_targets: x86_64-pc-windows-msvc
           - os: macos-latest
             target: aarch64-apple-darwin
+            bundles: app,dmg
+            rust_targets: aarch64-apple-darwin
           - os: macos-latest
             target: x86_64-apple-darwin
+            bundles: app,dmg
+            rust_targets: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
+    env:
+      VKS_SITE_URL: ${{ inputs.site == 'dev' && 'https://dev.vkontakte.store' || 'https://vkontakte.store' }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
 
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri
+          key: ${{ matrix.target }}
 
       - name: Зависимости Linux
         if: matrix.os == 'ubuntu-24.04'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev \
-            libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev
+            libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libxdo-dev rpm file
+
+      - name: Тесты
+        working-directory: desktop/src-tauri
+        run: cargo test --locked
+
+      - name: Версия совпадает с тегом
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version=$(jq -r .version desktop/src-tauri/tauri.conf.json)
+          tag="${GITHUB_REF_NAME#v}"
+          echo "версия $version, тег $GITHUB_REF_NAME"
+          case "$tag" in
+            "$version"|"$version"-*) ;;
+            *) echo "::error::Тег $GITHUB_REF_NAME не совпадает с версией $version в tauri.conf.json"; exit 1 ;;
+          esac
+
+      - name: Ключ подписи обновлений
+        id: signing
+        shell: bash
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -n "$KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Подпись обновлений включена"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Нет секрета TAURI_SIGNING_PRIVATE_KEY: сборка без файлов обновления"
+          fi
 
       - uses: tauri-apps/tauri-action@v0
         env:
-          VKS_SITE_URL: https://dev.vkontakte.store
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: desktop
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && 'v__VERSION__' || '' }}
-          releaseName: ${{ startsWith(github.ref, 'refs/tags/') && 'ВКонтакте Store v__VERSION__' || '' }}
+          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          releaseName: ${{ startsWith(github.ref, 'refs/tags/') && format('ВКонтакте Store {0}', github.ref_name) || '' }}
           releaseDraft: true
-          args: --target ${{ matrix.target }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          includeUpdaterJson: true
+          args: >-
+            --target ${{ matrix.target }}
+            --bundles ${{ matrix.bundles }}
+            ${{ steps.signing.outputs.enabled == 'false' && '--config {"bundle":{"createUpdaterArtifacts":false}}' || '' }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: vkontakte-store-${{ matrix.target }}
+          name: vkontakte-store-${{ matrix.target }}${{ inputs.site == 'dev' && '-dev' || '' }}
           path: |
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dmg
+            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.app.tar.gz
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.deb
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.AppImage
+            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.rpm
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
             desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.msi
-          if-no-files-found: ignore
+            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.sig
+          if-no-files-found: warn
