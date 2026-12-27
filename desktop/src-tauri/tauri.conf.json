@@ -42,6 +42,9 @@
         "desktopTemplate": "vkontakte-store.desktop"
       }
     },
+    "macOS": {
+      "signingIdentity": "-"
+    },
     "createUpdaterArtifacts": true,
     "publisher": "Vkontakte Store"
   },
