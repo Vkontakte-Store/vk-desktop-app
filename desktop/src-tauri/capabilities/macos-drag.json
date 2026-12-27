@@ -1,0 +1,20 @@
+{
+  "identifier": "macos-drag",
+  "description": "Только macOS: полоса заголовка прозрачная, поэтому страница своего сайта может двигать окно за пустые места верхней полосы и разворачивать его двойным кликом. Других команд страница не получает.",
+  "windows": ["main"],
+  "remote": {
+    "urls": [
+      "https://vkontakte.store/*",
+      "https://www.vkontakte.store/*",
+      "https://dev.vkontakte.store/*",
+      "https://app.vkontakte.store/*",
+      "http://localhost:*/*",
+      "http://127.0.0.1:*/*"
+    ]
+  },
+  "platforms": ["macOS"],
+  "permissions": [
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize"
+  ]
+}

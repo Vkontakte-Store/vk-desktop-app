@@ -21,6 +21,58 @@ pub const DEFAULT_SITE_URL: &str = "https://vkontakte.store";
 const WINDOW_TITLE: &str = "ВКонтакте Store";
 const WINDOW_LABEL: &str = "main";
 
+/// Только macOS. Системная полоса заголовка прозрачная и лежит поверх страницы,
+/// поэтому сайт должен знать, что он открыт в окне на macOS. Сайт удалённый,
+/// своего моста у страницы нет: признак — класс `desktop-macOS` на `<html>`.
+/// Ставится только на страницах своего сайта, не на входе VK ID и не на оплате.
+/// В полноэкранном режиме кнопки окна скрыты, тогда добавляется
+/// `desktop-macOS-fullscreen`, и сайт убирает отступ под них.
+#[cfg(target_os = "macos")]
+const MACOS_DESKTOP_SCRIPT: &str = r#"
+(function () {
+  var CLASS = 'desktop-macOS';
+  var FULL = 'desktop-macOS-fullscreen';
+  var HOSTS = ['vkontakte.store', 'www.vkontakte.store', 'dev.vkontakte.store', 'app.vkontakte.store'];
+  function ours() {
+    var h = location.hostname;
+    if (HOSTS.indexOf(h) !== -1) return location.protocol === 'https:';
+    return (h === 'localhost' || h === '127.0.0.1') && location.protocol === 'http:';
+  }
+  function mark() {
+    var root = document.documentElement;
+    if (root && ours() && !root.classList.contains(CLASS)) root.classList.add(CLASS);
+  }
+  window.__vksMacFullscreen = function (on) {
+    var root = document.documentElement;
+    if (!root || !ours()) return;
+    mark();
+    root.classList.toggle(FULL, !!on);
+  };
+  // Верхние полосы, за пустые места которых можно двигать окно.
+  // Кнопки, ссылки и вкладки внутри них Tauri сам оставляет кликабельными.
+  var BARS = '.vks-user-menu, .vks-header, .site-header, #landing header, .vks-boot';
+  function bars() {
+    if (!ours()) return;
+    var list = document.querySelectorAll(BARS);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].getAttribute('data-tauri-drag-region') !== 'deep') {
+        list[i].setAttribute('data-tauri-drag-region', 'deep');
+      }
+    }
+  }
+  function refresh() {
+    mark();
+    bars();
+  }
+  refresh();
+  document.addEventListener('DOMContentLoaded', refresh);
+  // Если страница сама перепишет class у <html>, класс возвращается.
+  try {
+    new MutationObserver(refresh).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+  } catch (e) {}
+})();
+"#;
+
 /// Схема ссылок, которые открывают приложение: `vkstore://open/app/...`.
 const DEEP_LINK_SCHEME: &str = "vkstore";
 
@@ -68,6 +120,17 @@ pub fn run() -> Result<(), String> {
     builder
         .menu(|app| build_menu(app))
         .on_menu_event(|app, event| on_menu(app, &event))
+        .on_window_event(|window, event| {
+            // Вход и выход из полноэкранного режима меняют размер окна.
+            #[cfg(target_os = "macos")]
+            if matches!(event, tauri::WindowEvent::Resized(_)) {
+                if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                    sync_macos_fullscreen(&webview);
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (window, event);
+        })
         .setup(move |app| {
             let handle = app.handle().clone();
 
@@ -108,7 +171,8 @@ pub fn run() -> Result<(), String> {
 
             let site_for_nav = site_for_window.clone();
             let site_for_load = site_for_window.clone();
-            let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(initial))
+            let builder =
+                WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(initial))
                 .title(WINDOW_TITLE)
                 .inner_size(1100.0, 720.0)
                 .min_inner_size(800.0, 480.0)
@@ -140,6 +204,8 @@ pub fn run() -> Result<(), String> {
                     if payload.event() != tauri::webview::PageLoadEvent::Finished {
                         return;
                     }
+                    #[cfg(target_os = "macos")]
+                    sync_macos_fullscreen(&window);
                     if is_offline_page(payload.url()) {
                         // Страница «нет связи» собрана внутрь приложения и не знает,
                         // прод это или dev: адрес подставляем отсюда.
@@ -150,10 +216,23 @@ pub fn run() -> Result<(), String> {
                         ));
                     }
                 })
-                .build()?;
+                ;
+
+            // Только macOS: страница сайта получает класс desktop-macOS на <html>.
+            #[cfg(target_os = "macos")]
+            let builder = builder
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true)
+                // Кнопки окна по центру верхней строки сайдбара высотой 44 px.
+                .traffic_light_position(tauri::LogicalPosition::new(16.0, 30.0))
+                .initialization_script(MACOS_DESKTOP_SCRIPT);
+
+            let window = builder.build()?;
 
             // Размер и положение с прошлого запуска. Если сохранённого нет, остаётся центр.
             let _ = window.restore_state(window_state_flags());
+            #[cfg(target_os = "macos")]
+            sync_macos_fullscreen(&window);
 
             // Сайт недоступен (нет сети, сервер лежит) — показываем свою страницу,
             // а не пустое окно или системную ошибку WebView.
@@ -177,6 +256,15 @@ pub fn run() -> Result<(), String> {
         })
         .run(tauri::generate_context!())
         .map_err(|err| err.to_string())
+}
+
+/// Сообщить странице, полноэкранное ли окно: в этом режиме macOS прячет кнопки окна.
+#[cfg(target_os = "macos")]
+fn sync_macos_fullscreen(window: &WebviewWindow) {
+    let full = window.is_fullscreen().unwrap_or(false);
+    let _ = window.eval(format!(
+        "window.__vksMacFullscreen && window.__vksMacFullscreen({full})"
+    ));
 }
 
 fn window_state_flags() -> StateFlags {
