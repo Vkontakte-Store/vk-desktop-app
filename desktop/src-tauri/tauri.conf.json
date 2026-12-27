@@ -43,6 +43,7 @@
       }
     },
     "macOS": {
+      "signingIdentity": "-",
       "entitlements": "Entitlements.plist"
     },
     "createUpdaterArtifacts": true,
