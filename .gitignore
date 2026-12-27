@@ -1,5 +1,4 @@
-node_modules
-dist
-build
+desktop/src-tauri/target/
+desktop/.ci-home/
 .DS_Store
-.dccache
+desktop/src-tauri/gen/
