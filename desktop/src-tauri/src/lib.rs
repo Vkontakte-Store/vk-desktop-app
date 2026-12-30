@@ -188,12 +188,16 @@ pub fn run() -> Result<(), String> {
                     let _ = window.set_title(WINDOW_TITLE);
                 })
                 .on_navigation(move |url| {
-                    if is_offline_page(url) || navigation_allowed(url, &site_for_nav) {
-                        return true;
+                    // На macOS wry 0.57 отдаёт сюда и навигацию фреймов, только URL.
+                    match navigation_decision(url, &site_for_nav) {
+                        NavigationDecision::Allow => true,
+                        NavigationDecision::Block => false,
+                        NavigationDecision::OpenExternal => {
+                            // Чужой адрес не оставляем под заголовком «ВКонтакте Store».
+                            open_external(url);
+                            false
+                        }
                     }
-                    // Чужой адрес не оставляем под заголовком «ВКонтакте Store».
-                    open_external(url);
-                    false
                 })
                 .on_new_window(|url, _features| {
                     // window.open (помощь, группа VK) всегда уходит в системный браузер.
@@ -541,6 +545,67 @@ const VK_ID_HOSTS: &[&str] = &["id.vk.ru", "id.vk.com", "login.vk.com", "login.v
 /// Чужой банк 3-D Secure сюда не входит: это уже не касса.
 const PAYMENT_HOSTS: &[&str] = &["yoomoney.ru", "yookassa.ru"];
 
+/// Что сделать с адресом из `on_navigation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavigationDecision {
+    /// Оставить в окне.
+    Allow,
+    /// Запретить молча: служебный фрейм Яндекс.Метрики.
+    Block,
+    /// Запретить и открыть во внешнем браузере.
+    OpenExternal,
+}
+
+/// Решение обработчика навигации окна. Служебные фреймы Метрики не пускаем
+/// в окно и не открываем снаружи: иначе на macOS при каждом запуске
+/// открывается `https://mc.yandex.ru/metrika/match.html`.
+fn navigation_decision(url: &Url, site: &Url) -> NavigationDecision {
+    if is_offline_page(url) || navigation_allowed(url, site) {
+        NavigationDecision::Allow
+    } else if is_yandex_metrika_frame(url) {
+        NavigationDecision::Block
+    } else {
+        NavigationDecision::OpenExternal
+    }
+}
+
+/// Служебный фрейм счётчика: схема http(s), хост `mc.yandex.*`, путь `/metrika/…`.
+/// Проверяем разобранный URL, без поиска подстроки во всей строке адреса.
+fn is_yandex_metrika_frame(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    is_mc_yandex_host(host) && url.path().starts_with("/metrika/")
+}
+
+/// `mc.yandex.ru`, `mc.yandex.com`, `mc.yandex.md`, `mc.yandex.com.tr` и такие же.
+/// `mc.yandex.ru.evil.test` и `mc.yandex.evil.com` не считаются хостом Метрики.
+fn is_mc_yandex_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let mut labels = host.split('.');
+    if labels.next() != Some("mc") || labels.next() != Some("yandex") {
+        return false;
+    }
+    match (labels.next(), labels.next(), labels.next()) {
+        (Some(tld), None, None) => is_dns_label(tld),
+        (Some("com"), Some(region), None) => is_dns_label(region),
+        _ => false,
+    }
+}
+
+fn is_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    !bytes.is_empty()
+        && bytes[0] != b'-'
+        && bytes[bytes.len() - 1] != b'-'
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
 /// В окне остаются хост сборки (и его вариант с www), вход VK ID и страница оплаты.
 /// http — только localhost и 127.0.0.1, и только если сама сборка локальная.
 pub fn navigation_allowed(url: &Url, site: &Url) -> bool {
@@ -692,7 +757,10 @@ async fn install_update_if_any(app: &AppHandle, manual: bool) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{navigation_allowed, parse_site_url, DEFAULT_SITE_URL};
+    use super::{
+        navigation_allowed, navigation_decision, parse_site_url, NavigationDecision,
+        DEFAULT_SITE_URL,
+    };
     use url::Url;
 
     fn parsed(raw: &str) -> Url {
@@ -805,6 +873,89 @@ mod tests {
             &local
         ));
         assert!(!navigation_allowed(&parsed("http://192.168.0.1/"), &local));
+    }
+
+    #[test]
+    fn metrika_frames_are_blocked_without_opening_browser() {
+        let site = parsed("https://vkontakte.store/");
+
+        for raw in [
+            "https://mc.yandex.ru/metrika/match.html",
+            "https://mc.yandex.com/metrika/match.html",
+            "https://mc.yandex.md/metrika/match.html",
+            "https://mc.yandex.com.tr/metrika/watch.js",
+            "http://mc.yandex.ru/metrika/match.html",
+            "https://MC.YANDEX.RU/metrika/match.html",
+        ] {
+            let url = parsed(raw);
+            assert!(
+                !navigation_allowed(&url, &site),
+                "{raw} не должен оставаться в окне"
+            );
+            assert_eq!(
+                navigation_decision(&url, &site),
+                NavigationDecision::Block,
+                "{raw}"
+            );
+        }
+
+        // Помощь, группа VK и прочие внешние ссылки по-прежнему уходят в браузер.
+        assert_eq!(
+            navigation_decision(&parsed("https://vk.com/vkstorevk"), &site),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://yandex.ru/support/metrica/"), &site),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://mc.yandex.ru/"), &site),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://metrika.yandex.ru/"), &site),
+            NavigationDecision::OpenExternal
+        );
+
+        // Вход VK ID и свой сайт остаются в окне.
+        assert_eq!(
+            navigation_decision(
+                &parsed("https://id.vk.ru/authorize?response_type=code"),
+                &site
+            ),
+            NavigationDecision::Allow
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://vkontakte.store/app"), &site),
+            NavigationDecision::Allow
+        );
+
+        // Подстрока в чужом адресе не делает его фреймом Метрики.
+        assert_eq!(
+            navigation_decision(
+                &parsed("https://evil.example/?next=https://mc.yandex.ru/metrika/match.html"),
+                &site
+            ),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(
+                &parsed("https://mc.yandex.ru.evil.test/metrika/match.html"),
+                &site
+            ),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(
+                &parsed("https://mc.yandex.evil.com/metrika/match.html"),
+                &site
+            ),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://notmc.yandex.ru/metrika/match.html"), &site),
+            NavigationDecision::OpenExternal
+        );
     }
 }
 
