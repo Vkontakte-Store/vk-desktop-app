@@ -23,14 +23,16 @@ const WINDOW_LABEL: &str = "main";
 
 /// Только macOS. Системная полоса заголовка прозрачная и лежит поверх страницы,
 /// поэтому сайт должен знать, что он открыт в окне на macOS. Сайт удалённый,
-/// своего моста у страницы нет: признак — класс `desktop-macOS` на `<html>`.
-/// Ставится только на страницах своего сайта, не на входе VK ID и не на оплате.
-/// В полноэкранном режиме кнопки окна скрыты, тогда добавляется
-/// `desktop-macOS-fullscreen`, и сайт убирает отступ под них.
+/// своего моста у страницы нет: признаки — классы `desktop-macOS` и
+/// `desktop-macOS-compact` на `<html>`. Ставятся только на страницах своего
+/// сайта, не на входе VK ID и не на оплате. В полноэкранном режиме кнопки окна
+/// скрыты, тогда добавляется `desktop-macOS-fullscreen`, и сайт убирает отступ
+/// под них.
 #[cfg(target_os = "macos")]
 const MACOS_DESKTOP_SCRIPT: &str = r#"
 (function () {
   var CLASS = 'desktop-macOS';
+  var COMPACT = 'desktop-macOS-compact';
   var FULL = 'desktop-macOS-fullscreen';
   var HOSTS = ['vkontakte.store', 'www.vkontakte.store', 'dev.vkontakte.store', 'app.vkontakte.store'];
   function ours() {
@@ -40,7 +42,9 @@ const MACOS_DESKTOP_SCRIPT: &str = r#"
   }
   function mark() {
     var root = document.documentElement;
-    if (root && ours() && !root.classList.contains(CLASS)) root.classList.add(CLASS);
+    if (!root || !ours()) return;
+    if (!root.classList.contains(CLASS)) root.classList.add(CLASS);
+    if (!root.classList.contains(COMPACT)) root.classList.add(COMPACT);
   }
   window.__vksMacFullscreen = function (on) {
     var root = document.documentElement;
@@ -66,7 +70,7 @@ const MACOS_DESKTOP_SCRIPT: &str = r#"
   }
   refresh();
   document.addEventListener('DOMContentLoaded', refresh);
-  // Если страница сама перепишет class у <html>, класс возвращается.
+  // Если страница сама перепишет class у <html>, классы возвращаются.
   try {
     new MutationObserver(refresh).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
   } catch (e) {}
@@ -188,16 +192,23 @@ pub fn run() -> Result<(), String> {
                     let _ = window.set_title(WINDOW_TITLE);
                 })
                 .on_navigation(move |url| {
-                    if is_offline_page(url) || navigation_allowed(url, &site_for_nav) {
-                        return true;
+                    // На macOS wry 0.57 отдаёт сюда и навигацию фреймов, только URL.
+                    match navigation_decision(url, &site_for_nav) {
+                        NavigationDecision::Allow => true,
+                        NavigationDecision::Block => false,
+                        NavigationDecision::OpenExternal => {
+                            // Чужой адрес не оставляем под заголовком «ВКонтакте Store».
+                            open_external(url);
+                            false
+                        }
                     }
-                    // Чужой адрес не оставляем под заголовком «ВКонтакте Store».
-                    open_external(url);
-                    false
                 })
                 .on_new_window(|url, _features| {
-                    // window.open (помощь, группа VK) всегда уходит в системный браузер.
-                    open_external(&url);
+                    // window.open (помощь, группа VK) уходит в системный браузер.
+                    // Служебный фрейм Метрики снаружи не открываем.
+                    if new_window_decision(&url) == NewWindowDecision::OpenExternal {
+                        open_external(&url);
+                    }
                     NewWindowResponse::Deny
                 })
                 .on_page_load(move |window, payload| {
@@ -234,13 +245,15 @@ pub fn run() -> Result<(), String> {
                 None => builder,
             };
 
-            // Только macOS: страница сайта получает класс desktop-macOS на <html>.
+            // Только macOS: страница сайта получает классы desktop-macOS
+            // и desktop-macOS-compact на <html>.
             #[cfg(target_os = "macos")]
             let builder = builder
                 .title_bar_style(tauri::TitleBarStyle::Overlay)
                 .hidden_title(true)
-                // Кнопки окна по центру верхней строки сайдбара высотой 44 px.
-                .traffic_light_position(tauri::LogicalPosition::new(16.0, 30.0))
+                // Центр красной кнопки — 16 pt от левого края: x задаёт левый край кнопки.
+                // y — кандидат, вертикаль на живом окне ещё не сверена.
+                .traffic_light_position(macos_traffic_light_position())
                 .initialization_script(MACOS_DESKTOP_SCRIPT);
 
             let window = builder.build()?;
@@ -275,6 +288,63 @@ pub fn run() -> Result<(), String> {
         })
         .run(tauri::generate_context!())
         .map_err(|err| err.to_string())
+}
+
+/// Левый край красной кнопки: при ширине кнопки около 14 pt центр оказывается
+/// в 16 pt от левого края окна.
+#[cfg(any(test, target_os = "macos"))]
+const MACOS_TRAFFIC_LIGHT_X: f64 = 9.0;
+/// Стартовый кандидат: связь y с вертикалью кнопок в tao не совпадает с x.
+#[cfg(any(test, target_os = "macos"))]
+const MACOS_TRAFFIC_LIGHT_Y: f64 = 18.0;
+/// Верхняя граница разумного отступа: выше окно уже не похоже на обычное.
+#[cfg(any(test, target_os = "macos"))]
+const MACOS_TRAFFIC_LIGHT_Y_MAX: f64 = 80.0;
+
+/// Позиция кнопок окна macOS. В обычной сборке y всегда значение по умолчанию.
+#[cfg(target_os = "macos")]
+fn macos_traffic_light_position() -> tauri::LogicalPosition<f64> {
+    tauri::LogicalPosition::new(MACOS_TRAFFIC_LIGHT_X, traffic_light_y())
+}
+
+/// y для `traffic_light_position`. Переменная `VKS_TRAFFIC_LIGHT_Y` читается
+/// только если сборка шла с `VKS_TEST_BUILD=1`.
+#[cfg(target_os = "macos")]
+fn traffic_light_y() -> f64 {
+    traffic_light_y_or_default(traffic_light_y_override().as_deref())
+}
+
+/// Значение из окружения только у тестовой сборки. В обычной сборке — `None`,
+/// переменная не читается.
+#[cfg(target_os = "macos")]
+fn traffic_light_y_override() -> Option<String> {
+    #[cfg(vks_test_build)]
+    {
+        std::env::var("VKS_TRAFFIC_LIGHT_Y").ok()
+    }
+    #[cfg(not(vks_test_build))]
+    {
+        None
+    }
+}
+
+/// Некорректное значение отбрасывается: остаётся [`MACOS_TRAFFIC_LIGHT_Y`].
+#[cfg(any(test, target_os = "macos"))]
+fn traffic_light_y_or_default(raw: Option<&str>) -> f64 {
+    raw.and_then(parse_traffic_light_y)
+        .unwrap_or(MACOS_TRAFFIC_LIGHT_Y)
+}
+
+/// Разбор `VKS_TRAFFIC_LIGHT_Y`: конечное число от 0 до [`MACOS_TRAFFIC_LIGHT_Y_MAX`].
+/// Пустая строка, мусор, бесконечность и выход за диапазон — `None`, тогда берётся значение по умолчанию.
+#[cfg(any(test, target_os = "macos"))]
+fn parse_traffic_light_y(raw: &str) -> Option<f64> {
+    let value: f64 = raw.trim().parse().ok()?;
+    if value.is_finite() && (0.0..=MACOS_TRAFFIC_LIGHT_Y_MAX).contains(&value) {
+        Some(value)
+    } else {
+        None
+    }
 }
 
 /// Сообщить странице, полноэкранное ли окно: в этом режиме macOS прячет кнопки окна.
@@ -541,6 +611,87 @@ const VK_ID_HOSTS: &[&str] = &["id.vk.ru", "id.vk.com", "login.vk.com", "login.v
 /// Чужой банк 3-D Secure сюда не входит: это уже не касса.
 const PAYMENT_HOSTS: &[&str] = &["yoomoney.ru", "yookassa.ru"];
 
+/// Что сделать с адресом из `on_navigation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavigationDecision {
+    /// Оставить в окне.
+    Allow,
+    /// Запретить молча: служебный фрейм Яндекс.Метрики.
+    Block,
+    /// Запретить и открыть во внешнем браузере.
+    OpenExternal,
+}
+
+/// Что сделать с адресом из `on_new_window`. Само окно приложения не создаётся.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewWindowDecision {
+    /// Запретить молча: служебный фрейм Яндекс.Метрики.
+    Deny,
+    /// Запретить новое окно и открыть адрес во внешнем браузере.
+    OpenExternal,
+}
+
+/// Решение обработчика `window.open`. Служебные фреймы Метрики не открываем
+/// снаружи: иначе на macOS при каждом запуске открывается
+/// `https://mc.yandex.ru/metrika/match.html`.
+fn new_window_decision(url: &Url) -> NewWindowDecision {
+    if is_yandex_metrika_frame(url) {
+        NewWindowDecision::Deny
+    } else {
+        NewWindowDecision::OpenExternal
+    }
+}
+
+/// Решение обработчика навигации окна. Служебные фреймы Метрики не пускаем
+/// в окно и не открываем снаружи: иначе на macOS при каждом запуске
+/// открывается `https://mc.yandex.ru/metrika/match.html`.
+fn navigation_decision(url: &Url, site: &Url) -> NavigationDecision {
+    if is_offline_page(url) || navigation_allowed(url, site) {
+        NavigationDecision::Allow
+    } else if is_yandex_metrika_frame(url) {
+        NavigationDecision::Block
+    } else {
+        NavigationDecision::OpenExternal
+    }
+}
+
+/// Служебный фрейм счётчика: схема http(s), хост `mc.yandex.*`, путь `/metrika/…`.
+/// Проверяем разобранный URL, без поиска подстроки во всей строке адреса.
+fn is_yandex_metrika_frame(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    is_mc_yandex_host(host) && url.path().starts_with("/metrika/")
+}
+
+/// `mc.yandex.ru`, `mc.yandex.com`, `mc.yandex.md`, `mc.yandex.com.tr` и такие же.
+/// `mc.yandex.ru.evil.test` и `mc.yandex.evil.com` не считаются хостом Метрики.
+fn is_mc_yandex_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let mut labels = host.split('.');
+    if labels.next() != Some("mc") || labels.next() != Some("yandex") {
+        return false;
+    }
+    match (labels.next(), labels.next(), labels.next()) {
+        (Some(tld), None, None) => is_dns_label(tld),
+        (Some("com"), Some(region), None) => is_dns_label(region),
+        _ => false,
+    }
+}
+
+fn is_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    !bytes.is_empty()
+        && bytes[0] != b'-'
+        && bytes[bytes.len() - 1] != b'-'
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
 /// В окне остаются хост сборки (и его вариант с www), вход VK ID и страница оплаты.
 /// http — только localhost и 127.0.0.1, и только если сама сборка локальная.
 pub fn navigation_allowed(url: &Url, site: &Url) -> bool {
@@ -692,7 +843,11 @@ async fn install_update_if_any(app: &AppHandle, manual: bool) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
-    use super::{navigation_allowed, parse_site_url, DEFAULT_SITE_URL};
+    use super::{
+        navigation_allowed, navigation_decision, new_window_decision, parse_site_url,
+        parse_traffic_light_y, traffic_light_y_or_default, NavigationDecision, NewWindowDecision,
+        DEFAULT_SITE_URL, MACOS_TRAFFIC_LIGHT_X, MACOS_TRAFFIC_LIGHT_Y,
+    };
     use url::Url;
 
     fn parsed(raw: &str) -> Url {
@@ -805,6 +960,194 @@ mod tests {
             &local
         ));
         assert!(!navigation_allowed(&parsed("http://192.168.0.1/"), &local));
+    }
+
+    #[test]
+    fn metrika_frames_are_blocked_without_opening_browser() {
+        let site = parsed("https://vkontakte.store/");
+
+        for raw in [
+            "https://mc.yandex.ru/metrika/match.html",
+            "https://mc.yandex.com/metrika/match.html",
+            "https://mc.yandex.md/metrika/match.html",
+            "https://mc.yandex.com.tr/metrika/watch.js",
+            "http://mc.yandex.ru/metrika/match.html",
+            "https://MC.YANDEX.RU/metrika/match.html",
+        ] {
+            let url = parsed(raw);
+            assert!(
+                !navigation_allowed(&url, &site),
+                "{raw} не должен оставаться в окне"
+            );
+            assert_eq!(
+                navigation_decision(&url, &site),
+                NavigationDecision::Block,
+                "{raw}"
+            );
+        }
+
+        // Помощь, группа VK и прочие внешние ссылки по-прежнему уходят в браузер.
+        assert_eq!(
+            navigation_decision(&parsed("https://vk.com/vkstorevk"), &site),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://yandex.ru/support/metrica/"), &site),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://mc.yandex.ru/"), &site),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://metrika.yandex.ru/"), &site),
+            NavigationDecision::OpenExternal
+        );
+
+        // Вход VK ID и свой сайт остаются в окне.
+        assert_eq!(
+            navigation_decision(
+                &parsed("https://id.vk.ru/authorize?response_type=code"),
+                &site
+            ),
+            NavigationDecision::Allow
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://vkontakte.store/app"), &site),
+            NavigationDecision::Allow
+        );
+
+        // Подстрока в чужом адресе не делает его фреймом Метрики.
+        assert_eq!(
+            navigation_decision(
+                &parsed("https://evil.example/?next=https://mc.yandex.ru/metrika/match.html"),
+                &site
+            ),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(
+                &parsed("https://mc.yandex.ru.evil.test/metrika/match.html"),
+                &site
+            ),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(
+                &parsed("https://mc.yandex.evil.com/metrika/match.html"),
+                &site
+            ),
+            NavigationDecision::OpenExternal
+        );
+        assert_eq!(
+            navigation_decision(&parsed("https://notmc.yandex.ru/metrika/match.html"), &site),
+            NavigationDecision::OpenExternal
+        );
+    }
+
+    #[test]
+    fn new_window_denies_metrika_without_opening_browser() {
+        for raw in [
+            "https://mc.yandex.ru/metrika/match.html",
+            "https://mc.yandex.com/metrika/match.html",
+            "https://mc.yandex.md/metrika/match.html",
+            "https://mc.yandex.com.tr/metrika/watch.js",
+            "http://mc.yandex.ru/metrika/match.html",
+            "https://MC.YANDEX.RU/metrika/match.html",
+        ] {
+            assert_eq!(
+                new_window_decision(&parsed(raw)),
+                NewWindowDecision::Deny,
+                "{raw}"
+            );
+        }
+
+        // Помощь, группа VK и прочие внешние ссылки по-прежнему уходят в браузер.
+        assert_eq!(
+            new_window_decision(&parsed("https://vk.com/vkstorevk")),
+            NewWindowDecision::OpenExternal
+        );
+        assert_eq!(
+            new_window_decision(&parsed("https://yandex.ru/support/metrica/")),
+            NewWindowDecision::OpenExternal
+        );
+        assert_eq!(
+            new_window_decision(&parsed("https://mc.yandex.ru/")),
+            NewWindowDecision::OpenExternal
+        );
+        assert_eq!(
+            new_window_decision(&parsed("https://metrika.yandex.ru/")),
+            NewWindowDecision::OpenExternal
+        );
+
+        // Вход VK ID и оплата, если их открыли через window.open, тоже снаружи.
+        assert_eq!(
+            new_window_decision(&parsed("https://id.vk.ru/authorize?response_type=code")),
+            NewWindowDecision::OpenExternal
+        );
+        assert_eq!(
+            new_window_decision(&parsed("https://yoomoney.ru/checkout/payments/v2/contract")),
+            NewWindowDecision::OpenExternal
+        );
+        assert_eq!(
+            new_window_decision(&parsed("https://yookassa.ru/checkout")),
+            NewWindowDecision::OpenExternal
+        );
+
+        // Подстрока в чужом адресе не делает его фреймом Метрики.
+        assert_eq!(
+            new_window_decision(&parsed(
+                "https://evil.example/?next=https://mc.yandex.ru/metrika/match.html"
+            )),
+            NewWindowDecision::OpenExternal
+        );
+        assert_eq!(
+            new_window_decision(&parsed("https://mc.yandex.ru.evil.test/metrika/match.html")),
+            NewWindowDecision::OpenExternal
+        );
+        assert_eq!(
+            new_window_decision(&parsed("https://mc.yandex.evil.com/metrika/match.html")),
+            NewWindowDecision::OpenExternal
+        );
+        assert_eq!(
+            new_window_decision(&parsed("https://notmc.yandex.ru/metrika/match.html")),
+            NewWindowDecision::OpenExternal
+        );
+    }
+
+    #[test]
+    fn traffic_light_y_parses_finite_values_in_range() {
+        assert_eq!(MACOS_TRAFFIC_LIGHT_X, 9.0);
+        assert_eq!(MACOS_TRAFFIC_LIGHT_Y, 18.0);
+
+        for raw in ["18", "16", "12", "6", "0", " 18.0 ", "0.0"] {
+            let expected: f64 = raw.trim().parse().unwrap();
+            assert_eq!(parse_traffic_light_y(raw), Some(expected), "{raw}");
+            assert_eq!(traffic_light_y_or_default(Some(raw)), expected, "{raw}");
+        }
+
+        for raw in [
+            "",
+            "   ",
+            "abc",
+            "18px",
+            "18,5",
+            "-1",
+            "81",
+            "NaN",
+            "inf",
+            "-inf",
+            "1e999",
+        ] {
+            assert_eq!(parse_traffic_light_y(raw), None, "{raw}");
+            assert_eq!(
+                traffic_light_y_or_default(Some(raw)),
+                MACOS_TRAFFIC_LIGHT_Y,
+                "{raw}"
+            );
+        }
+
+        assert_eq!(traffic_light_y_or_default(None), MACOS_TRAFFIC_LIGHT_Y);
     }
 }
 
