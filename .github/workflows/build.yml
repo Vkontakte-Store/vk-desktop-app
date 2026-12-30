@@ -46,7 +46,9 @@ jobs:
             bundles: app,dmg
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             second_target: x86_64-apple-darwin
-    runs-on: ${{ matrix.os }}
+    # Не по тегу: macos-15-intel. macos-latest (arm64) дважды не получил раннер за 15 мин.
+    # macos-15 тоже arm64, очередь та же. По тегу остаётся macos-latest.
+    runs-on: ${{ startsWith(github.ref, 'refs/tags/') && matrix.os || (matrix.os == 'macos-latest' && 'macos-15-intel' || matrix.os) }}
     permissions:
       contents: write
     env:
