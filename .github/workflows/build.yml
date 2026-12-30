@@ -106,6 +106,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Вне тега — тестовая сборка: в бинарник попадает cfg(vks_test_build),
+          # и окно читает VKS_TRAFFIC_LIGHT_Y. По тегу v* значение пустое.
+          VKS_TEST_BUILD: ${{ !startsWith(github.ref, 'refs/tags/') && '1' || '' }}
         with:
           projectPath: desktop
           tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
@@ -126,6 +129,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Вне тега — тестовая сборка: в бинарник попадает cfg(vks_test_build),
+          # и окно читает VKS_TRAFFIC_LIGHT_Y. По тегу v* значение пустое.
+          VKS_TEST_BUILD: ${{ !startsWith(github.ref, 'refs/tags/') && '1' || '' }}
         with:
           projectPath: desktop
           tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
@@ -140,7 +146,8 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: vkontakte-store-${{ matrix.target }}${{ inputs.site == 'dev' && '-dev' || '' }}
+          # Суффикс -test отличает артефакты сборок не по тегу.
+          name: vkontakte-store-${{ matrix.target }}${{ inputs.site == 'dev' && '-dev' || '' }}${{ !startsWith(github.ref, 'refs/tags/') && '-test' || '' }}
           path: |
             desktop/src-tauri/target/*-apple-darwin/release/bundle/**/*.dmg
             desktop/src-tauri/target/*-apple-darwin/release/bundle/**/*.app.tar.gz
